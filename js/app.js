@@ -1,8 +1,15 @@
+import './loan/db-loan.js';
 import { registerRoute, handleRouteChange, navigate, goBack } from './router.js';
 
 // Register all routes with lazy loading
 registerRoute('dashboard', () => import('./views/dashboard.js'));
 registerRoute('statistics', () => import('./views/statistics.js'));
+registerRoute('loan', () => import('./views/loan.js'));
+registerRoute('loan-schedule', () => import('./views/loan-schedule.js'));
+registerRoute('loan-settings', () => import('./views/loan-settings.js'));
+registerRoute('loan-prepay', () => import('./views/loan-prepay.js'));
+registerRoute('loan-personal', () => import('./views/loan-personal.js'));
+registerRoute('loan-gjj', () => import('./views/loan-gjj.js'));
 registerRoute('account-detail', () => import('./views/account-detail.js'));
 
 // Initialize app

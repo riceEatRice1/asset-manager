@@ -37,11 +37,24 @@ export function parseRoute(hash) {
     return { path: 'account-detail', params: { id: parseInt(parts[1]) } };
   }
 
+  if (parts[0] === 'loan') {
+    const sub = parts[1] || '';
+    const subRoutes = {
+      '': 'loan',
+      schedule: 'loan-schedule',
+      settings: 'loan-settings',
+      prepay: 'loan-prepay',
+      personal: 'loan-personal',
+      gjj: 'loan-gjj'
+    };
+    return { path: subRoutes[sub] || 'loan', params: {} };
+  }
+
   return { path: parts[0], params: {} };
 }
 
 // Tabs that show in the tab bar
-const TAB_ROUTES = new Set(['dashboard', 'statistics']);
+const TAB_ROUTES = new Set(['dashboard', 'statistics', 'loan']);
 
 export function isTabRoute(path) {
   return TAB_ROUTES.has(path);

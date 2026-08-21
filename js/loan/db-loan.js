@@ -1,0 +1,470 @@
+import { db } from '../db.js';
+import {
+  generateEqualPrincipalSchedule,
+  applyPrepayment,
+  recalcFromPeriod,
+  sumSchedule,
+  getNextUnpaidPeriod
+} from './calculator.js';
+
+// Dexie v2 表定义（与 v1 并存升级）
+db.version(2).stores({
+  accounts: '++id, order, type, isArchived',
+  records: '++id, accountId, date, [accountId+date]',
+  loanProfile: '++id',
+  loanSchedule: '++id, scheduleType, [scheduleType+periodIndex]',
+  loanPayments: '++id, periodIndex, date, status',
+  loanScenarios: '++id, createdAt',
+  loanGoals: '++id, type',
+  loanPlannedPrepays: '++id, plannedDate'
+});
+
+db.version(3).stores({
+  accounts: '++id, order, type, isArchived',
+  records: '++id, accountId, date, [accountId+date]',
+  loanProfile: '++id',
+  loanSchedule: '++id, scheduleType, [scheduleType+periodIndex]',
+  loanPayments: '++id, periodIndex, date, status',
+  loanScenarios: '++id, createdAt',
+  loanGoals: '++id, type',
+  loanPlannedPrepays: '++id, plannedDate',
+  loanPersonalBorrowers: '++id, order',
+  loanPersonalPayments: '++id, borrowerId, date, [borrowerId+date]'
+}).upgrade(async tx => {
+  const profile = await tx.table('loanProfile').toCollection().first();
+  if (!profile) return;
+  const hasBorrowers = (await tx.table('loanPersonalBorrowers').count()) > 0;
+  if (hasBorrowers) return;
+  const principal = profile.personalPrincipal || 0;
+  const paid = profile.personalPaid || 0;
+  if (principal <= 0 && paid <= 0) return;
+
+  const borrowerId = await tx.table('loanPersonalBorrowers').add({
+    name: '个人借贷',
+    principalCents: principal,
+    order: 0,
+    createdAt: Date.now()
+  });
+  if (paid > 0) {
+    await tx.table('loanPersonalPayments').add({
+      borrowerId,
+      date: new Date().toISOString().slice(0, 10),
+      amountCents: paid,
+      note: '自旧版迁移',
+      createdAt: Date.now(),
+      updatedAt: Date.now()
+    });
+  }
+});
+
+// ========== Profile ==========
+
+export async function getLoanProfile() {
+  return db.loanProfile.toCollection().first();
+}
+
+export async function hasLoanProfile() {
+  return (await db.loanProfile.count()) > 0;
+}
+
+export async function saveLoanProfile(data) {
+  const existing = await getLoanProfile();
+  const now = Date.now();
+  const payload = {
+    gjjPrincipal: data.gjjPrincipal,
+    personalPrincipal: 0,
+    personalPaid: 0,
+    firstPaymentDate: data.firstPaymentDate,
+    annualRate: data.annualRate ?? 0.026,
+    termMonths: data.termMonths ?? 360,
+    repaymentMethod: 'equal_principal',
+    updatedAt: now
+  };
+
+  if (existing) {
+    await db.loanProfile.update(existing.id, payload);
+    return existing.id;
+  }
+  return db.loanProfile.add({ ...payload, createdAt: now });
+}
+
+export async function updateLoanProfile(changes) {
+  const profile = await getLoanProfile();
+  if (!profile) return;
+  await db.loanProfile.update(profile.id, { ...changes, updatedAt: Date.now() });
+}
+
+// ========== Schedule ==========
+
+export async function clearSchedules(scheduleType) {
+  await db.loanSchedule.where('scheduleType').equals(scheduleType).delete();
+}
+
+export async function saveScheduleRows(scheduleType, rows) {
+  await clearSchedules(scheduleType);
+  const records = rows.map(row => ({ scheduleType, ...row }));
+  await db.loanSchedule.bulkAdd(records);
+}
+
+export async function getScheduleRows(scheduleType) {
+  const rows = await db.loanSchedule
+    .where('scheduleType')
+    .equals(scheduleType)
+    .sortBy('periodIndex');
+  return rows;
+}
+
+export async function initializeLoanSchedules(profile) {
+  const rows = generateEqualPrincipalSchedule({
+    principalCents: profile.gjjPrincipal,
+    annualRate: profile.annualRate,
+    termMonths: profile.termMonths,
+    firstPaymentDate: profile.firstPaymentDate
+  });
+  await db.transaction('rw', [db.loanSchedule, db.loanPayments], async () => {
+    await saveScheduleRows('baseline', rows);
+    await saveScheduleRows('active', rows.map(r => ({ ...r })));
+  });
+  return rows;
+}
+
+export async function regenerateActiveSchedule(rows) {
+  await saveScheduleRows('active', rows);
+}
+
+// ========== Payments ==========
+
+export async function getConfirmedPayments() {
+  return db.loanPayments.where('status').equals('confirmed').toArray();
+}
+
+export async function getPaymentForPeriod(periodIndex) {
+  return db.loanPayments
+    .where('periodIndex')
+    .equals(periodIndex)
+    .first();
+}
+
+export async function confirmPeriodPayment(periodIndex, scheduleRow) {
+  const existing = await getPaymentForPeriod(periodIndex);
+  const payload = {
+    periodIndex,
+    date: scheduleRow.dueDate,
+    actualPrincipal: scheduleRow.plannedPrincipal,
+    actualInterest: scheduleRow.plannedInterest,
+    isPrepayment: 0,
+    prepayAmount: 0,
+    status: 'confirmed',
+    note: ''
+  };
+  if (existing) {
+    await db.loanPayments.update(existing.id, payload);
+  } else {
+    await db.loanPayments.add(payload);
+  }
+}
+
+export async function recordPrepayment({ periodIndex, date, prepayAmount, note }) {
+  await db.loanPayments.add({
+    periodIndex,
+    date,
+    actualPrincipal: prepayAmount,
+    actualInterest: 0,
+    isPrepayment: 1,
+    prepayAmount,
+    status: 'confirmed',
+    note: note || ''
+  });
+}
+
+// ========== Scenarios ==========
+
+export async function getScenarios() {
+  return db.loanScenarios.orderBy('createdAt').reverse().toArray();
+}
+
+export async function saveScenario(data) {
+  return db.loanScenarios.add({
+    ...data,
+    createdAt: Date.now()
+  });
+}
+
+export async function deleteScenario(id) {
+  return db.loanScenarios.delete(id);
+}
+
+export function isScenarioAdopted(scenario, payments) {
+  if (scenario.adoptedAt) return true;
+  return payments.some(
+    p =>
+      p.isPrepayment &&
+      p.periodIndex === scenario.periodIndex &&
+      p.prepayAmount === scenario.prepayAmount &&
+      p.date === scenario.prepayDate
+  );
+}
+
+export async function adoptScenario(scenario) {
+  const payments = await getConfirmedPayments();
+  if (isScenarioAdopted(scenario, payments)) {
+    throw new Error('该方案已采纳');
+  }
+
+  const { applyPrepayment } = await import('./calculator.js');
+  const profile = await getLoanProfile();
+  if (!profile) throw new Error('请先完成公积金设置');
+
+  const active = await getScheduleRows('active');
+  const periodIndex = scenario.periodIndex;
+  if (!periodIndex || !active.some(r => r.periodIndex === periodIndex)) {
+    throw new Error('方案期次无效，请重新模拟并保存');
+  }
+
+  const shortenYears =
+    Number(scenario.shortenYears) ||
+    Number(scenario.snapshot?.shortenYears) ||
+    0;
+  if (scenario.adjustMode === 'shorten_term' && shortenYears < 1) {
+    throw new Error('缩短年限方案缺少「缩短年数」，请重新生成并保存');
+  }
+
+  const newRows = applyPrepayment(
+    active,
+    periodIndex,
+    scenario.prepayAmount,
+    scenario.adjustMode,
+    profile.annualRate,
+    profile.termMonths,
+    {
+      shortenYears,
+      principalCents: profile.gjjPrincipal
+    }
+  );
+  await db.transaction('rw', [db.loanSchedule, db.loanPayments, db.loanScenarios], async () => {
+    await regenerateActiveSchedule(newRows);
+    await recordPrepayment({
+      periodIndex,
+      date: scenario.prepayDate,
+      prepayAmount: scenario.prepayAmount,
+      note: scenario.name || '提前还款'
+    });
+    await db.loanScenarios.update(scenario.id, { adoptedAt: Date.now() });
+  });
+}
+
+// ========== Goals & Planned ==========
+
+export async function getLoanGoals() {
+  return db.loanGoals.toArray();
+}
+
+export async function saveLoanGoal(goal) {
+  if (goal.id) {
+    return db.loanGoals.update(goal.id, goal);
+  }
+  return db.loanGoals.add(goal);
+}
+
+export async function deleteLoanGoal(id) {
+  return db.loanGoals.delete(id);
+}
+
+export async function getPlannedPrepays() {
+  return db.loanPlannedPrepays.orderBy('plannedDate').toArray();
+}
+
+export async function savePlannedPrepay(data) {
+  if (data.id) {
+    return db.loanPlannedPrepays.update(data.id, data);
+  }
+  return db.loanPlannedPrepays.add({
+    includedInForecast: 1,
+    preferredMode: 'shorten_term',
+    ...data
+  });
+}
+
+export async function deletePlannedPrepay(id) {
+  return db.loanPlannedPrepays.delete(id);
+}
+
+// ========== Personal borrowers & payments ==========
+
+export async function getPersonalBorrowers() {
+  return db.loanPersonalBorrowers.orderBy('order').toArray();
+}
+
+export async function addPersonalBorrower({ name, principalCents }) {
+  const last = await db.loanPersonalBorrowers.orderBy('order').last();
+  const order = last ? last.order + 1 : 0;
+  return db.loanPersonalBorrowers.add({
+    name: name.trim(),
+    principalCents,
+    order,
+    createdAt: Date.now()
+  });
+}
+
+export async function updatePersonalBorrower(id, changes) {
+  return db.loanPersonalBorrowers.update(id, changes);
+}
+
+export async function deletePersonalBorrower(id) {
+  await db.transaction('rw', [db.loanPersonalBorrowers, db.loanPersonalPayments], async () => {
+    await db.loanPersonalPayments.where('borrowerId').equals(id).delete();
+    await db.loanPersonalBorrowers.delete(id);
+  });
+}
+
+export async function getPersonalPayments(borrowerId) {
+  return db.loanPersonalPayments
+    .where('borrowerId')
+    .equals(borrowerId)
+    .sortBy('date');
+}
+
+export async function getAllPersonalPayments() {
+  return db.loanPersonalPayments.orderBy('date').toArray();
+}
+
+export async function addPersonalPayment({ borrowerId, date, amountCents, note }) {
+  const now = Date.now();
+  return db.loanPersonalPayments.add({
+    borrowerId,
+    date,
+    amountCents,
+    note: note || '',
+    createdAt: now,
+    updatedAt: now
+  });
+}
+
+export async function updatePersonalPayment(id, changes) {
+  return db.loanPersonalPayments.update(id, {
+    ...changes,
+    updatedAt: Date.now()
+  });
+}
+
+export async function deletePersonalPayment(id) {
+  return db.loanPersonalPayments.delete(id);
+}
+
+export async function getPersonalLoansSummary() {
+  const borrowers = await getPersonalBorrowers();
+  const allPayments = await getAllPersonalPayments();
+  const paidByBorrower = {};
+  for (const p of allPayments) {
+    paidByBorrower[p.borrowerId] =
+      (paidByBorrower[p.borrowerId] || 0) + (p.amountCents || 0);
+  }
+
+  const items = borrowers.map(b => {
+    const paid = paidByBorrower[b.id] || 0;
+    const principal = b.principalCents || 0;
+    return {
+      ...b,
+      paid,
+      remaining: Math.max(0, principal - paid)
+    };
+  });
+
+  const totalPrincipal = items.reduce((s, b) => s + b.principalCents, 0);
+  const totalPaid = items.reduce((s, b) => s + b.paid, 0);
+
+  return {
+    borrowers: items,
+    totalPrincipal,
+    totalPaid,
+    totalRemaining: Math.max(0, totalPrincipal - totalPaid)
+  };
+}
+
+// ========== Analytics ==========
+
+export async function getLoanSummary() {
+  const profile = await getLoanProfile();
+  if (!profile) return null;
+
+  const baseline = await getScheduleRows('baseline');
+  const active = await getScheduleRows('active');
+  const payments = await getConfirmedPayments();
+  const confirmedPeriods = payments
+    .filter(p => !p.isPrepayment)
+    .map(p => p.periodIndex);
+
+  const baseSum = sumSchedule(baseline);
+  const activeSum = sumSchedule(active);
+
+  let paidPrincipal = 0;
+  let paidInterest = 0;
+  for (const p of payments) {
+    if (p.isPrepayment) {
+      paidPrincipal += p.prepayAmount || 0;
+    } else {
+      paidPrincipal += p.actualPrincipal || 0;
+      paidInterest += p.actualInterest || 0;
+    }
+  }
+
+  const nextPeriod = getNextUnpaidPeriod(active, confirmedPeriods);
+  const paidThrough =
+    confirmedPeriods.length > 0 ? Math.max(...confirmedPeriods) : 0;
+  const remainingRows = active.filter(r => r.periodIndex > paidThrough);
+  const remainSum = sumSchedule(remainingRows);
+
+  const personal = await getPersonalLoansSummary();
+  const planRemainingMonths = remainingRows.length;
+  const planEndDate = active.length
+    ? active[active.length - 1].dueDate
+    : null;
+  const baselineEndDate = baseline.length
+    ? baseline[baseline.length - 1].dueDate
+    : null;
+  const adoptedPrepays = payments
+    .filter(p => p.isPrepayment)
+    .sort((a, b) => (b.date || '').localeCompare(a.date || ''));
+
+  return {
+    profile,
+    baseline,
+    active,
+    baseSum,
+    activeSum,
+    paidPrincipal,
+    paidInterest,
+    nextPeriod,
+    remainingPrincipal: remainSum.principal,
+    remainingInterest: remainSum.interest,
+    planRemainingMonths,
+    planEndDate,
+    baselineEndDate,
+    adoptedPrepays,
+    personal,
+    totalLoan: (profile.gjjPrincipal || 0) + personal.totalPrincipal
+  };
+}
+
+export async function updateRateAndRecalc(newRate) {
+  const profile = await getLoanProfile();
+  if (!profile) return;
+  await updateLoanProfile({ annualRate: newRate });
+
+  const payments = await getConfirmedPayments();
+  const confirmedPeriods = payments
+    .filter(p => !p.isPrepayment)
+    .map(p => p.periodIndex);
+  const paidThrough =
+    confirmedPeriods.length > 0 ? Math.max(...confirmedPeriods) : 0;
+  const fromPeriod = paidThrough + 1;
+
+  const active = await getScheduleRows('active');
+  const newRows = recalcFromPeriod(
+    active,
+    fromPeriod,
+    newRate,
+    profile.termMonths
+  );
+  await regenerateActiveSchedule(newRows);
+}
