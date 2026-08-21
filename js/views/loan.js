@@ -1,7 +1,11 @@
 import { formatCurrency } from '../utils/format.js';
 import { renderEmptyState } from './components.js';
 import { navigate } from '../router.js';
-import { hasLoanProfile, getLoanSummary } from '../loan/db-loan.js';
+import {
+  hasLoanProfile,
+  getLoanSummary,
+  getPersonalLoansSummary
+} from '../loan/db-loan.js';
 
 export const title = '还贷';
 
@@ -23,13 +27,10 @@ export async function mount() {
 async function refresh() {
   const container = document.getElementById('loan-view');
   const hasGjj = await hasLoanProfile();
-  const s = hasGjj ? await getLoanSummary() : null;
-  const personal = s?.personal ?? {
-    borrowers: [],
-    totalPrincipal: 0,
-    totalPaid: 0,
-    totalRemaining: 0
-  };
+  const [s, personal] = await Promise.all([
+    hasGjj ? getLoanSummary() : Promise.resolve(null),
+    getPersonalLoansSummary()
+  ]);
 
   let personalBorrowersHtml = '';
   if (personal.borrowers.length === 0) {
@@ -48,7 +49,8 @@ async function refresh() {
   }
 
   const gjjPrincipal = s?.profile?.gjjPrincipal ?? 0;
-  const totalLoan = (hasGjj ? gjjPrincipal : 0) + personal.totalPrincipal;
+  const totalLoan = gjjPrincipal + personal.totalPrincipal;
+  const remainingLoan = (s?.remainingPrincipal ?? 0) + personal.totalRemaining;
 
   let gjjCardHtml = '';
   if (!hasGjj) {
@@ -70,9 +72,9 @@ async function refresh() {
 
   container.innerHTML = `
     <div class="loan-hero card">
-      <div class="loan-hero-label">贷款合计</div>
-      <div class="loan-hero-value">${formatCurrency(totalLoan)}</div>
-      <div class="loan-hero-sub">个人 ${formatCurrency(personal.totalPrincipal)} · 公积金 ${formatCurrency(gjjPrincipal)}</div>
+      <div class="loan-hero-label">剩余贷款</div>
+      <div class="loan-hero-value">${formatCurrency(remainingLoan)}</div>
+      <div class="loan-hero-sub">贷款总数 ${formatCurrency(totalLoan)}</div>
     </div>
 
     <div class="card loan-section-card">
