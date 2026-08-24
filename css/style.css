@@ -1200,6 +1200,22 @@ input, textarea, select {
   opacity: 0.55;
 }
 
+.loan-period-row.is-latest-paid {
+  opacity: 1;
+}
+
+.loan-rollback-btn {
+  margin-top: 4px;
+  color: var(--color-danger);
+  background: transparent;
+  font-size: var(--font-size-sm);
+  line-height: 1.5;
+}
+
+.loan-rollback-btn:disabled {
+  opacity: 0.5;
+}
+
 .loan-period-row.is-next {
   background: var(--color-primary-light);
 }

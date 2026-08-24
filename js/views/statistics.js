@@ -54,7 +54,7 @@ async function refreshView() {
         <div class="list-item" id="clear-cache-btn">
           <div class="list-item-content">
             <div class="list-item-title">清除缓存</div>
-            <div class="list-item-subtitle">清除 Service Worker 缓存并重新加载</div>
+            <div class="list-item-subtitle">清理页面缓存、更新代码并校正还贷计划，不删除业务数据</div>
           </div>
           <span class="list-item-chevron">›</span>
         </div>
@@ -873,7 +873,7 @@ function destroyCharts() {
 async function clearAllCache() {
   showModal({
     title: '清除缓存',
-    message: '确定要清除所有缓存吗？\n\n这将删除 Service Worker 缓存并重新加载页面，\n确保使用最新的代码版本。',
+    message: '确定要清除页面缓存吗？\n\n将清理 Service Worker 和 Cache Storage，校正还贷计划后重新加载。\n不会删除资产、贷款和还款记录。',
     confirmText: '清除',
     cancelText: '取消',
     danger: true,
@@ -895,7 +895,10 @@ async function clearAllCache() {
           );
         }
 
-        showToast('缓存已清除，正在重新加载...');
+        const { reconcileAdoptedLoanPlan } = await import('../loan/db-loan.js');
+        await reconcileAdoptedLoanPlan();
+
+        showToast('页面缓存已清除，还贷计划已校正，正在重新加载...');
         
         // Reload page after a short delay
         setTimeout(() => {

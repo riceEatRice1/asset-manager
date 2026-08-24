@@ -1,10 +1,11 @@
 import { formatCurrency } from '../utils/format.js';
-import { showToast } from './components.js';
+import { showToast, showModal } from './components.js';
 import {
   getLoanProfile,
   getScheduleRows,
   getConfirmedPayments,
   confirmPeriodPayment,
+  rollbackLatestPeriodPayment,
   reconcileAdoptedLoanPlan
 } from '../loan/db-loan.js';
 import { getNextUnpaidPeriod } from '../loan/calculator.js';
@@ -30,7 +31,9 @@ async function refresh() {
   await reconcileAdoptedLoanPlan();
   const active = await getScheduleRows('active');
   const payments = await getConfirmedPayments();
-  const confirmed = payments.filter(p => !p.isPrepayment).map(p => p.periodIndex);
+  const confirmedPayments = payments.filter(payment => !payment.isPrepayment);
+  const confirmed = confirmedPayments.map(payment => payment.periodIndex);
+  const latestConfirmedPeriod = confirmed.length > 0 ? Math.max(...confirmed) : null;
   const next = getNextUnpaidPeriod(active, confirmed);
 
   const byYear = {};
@@ -61,16 +64,19 @@ async function refresh() {
       <div class="list-group" style="margin-top:0">`;
     for (const row of rows) {
       const done = confirmed.includes(row.periodIndex);
+      const canRollback = done && row.periodIndex === latestConfirmedPeriod;
       const isNext = next && row.periodIndex === next.periodIndex;
       html += `
-        <div class="list-item loan-period-row ${done ? 'is-paid' : ''} ${isNext ? 'is-next' : ''}" data-period="${row.periodIndex}">
+        <div class="list-item loan-period-row ${done ? 'is-paid' : ''} ${canRollback ? 'is-latest-paid' : ''} ${isNext ? 'is-next' : ''}" data-period="${row.periodIndex}">
           <div class="list-item-content">
             <div class="list-item-title">第 ${row.periodIndex} 期 · ${row.dueDate}</div>
             <div class="list-item-subtitle">本金 ${formatCurrency(row.plannedPrincipal)} · 利息 ${formatCurrency(row.plannedInterest)}</div>
           </div>
           <div class="list-item-right">
             <div class="list-item-amount">${formatCurrency(row.plannedPayment)}</div>
-            <div class="list-item-subtitle">${done ? '已还' : ''}</div>
+            ${canRollback
+              ? `<button type="button" class="loan-rollback-btn" data-period="${row.periodIndex}" data-date="${row.dueDate}">回退</button>`
+              : `<div class="list-item-subtitle">${done ? '已还' : ''}</div>`}
           </div>
         </div>`;
     }
@@ -78,6 +84,29 @@ async function refresh() {
   }
 
   container.innerHTML = html;
+
+  container.querySelector('.loan-rollback-btn')?.addEventListener('click', event => {
+    const button = event.currentTarget;
+    const periodIndex = Number(button.dataset.period);
+    showModal({
+      title: '回退最新还款',
+      message: `确定将第 ${periodIndex} 期（${button.dataset.date}）改为未还吗？\n\n每次只能回退最新一期，提前还款记录不会删除。`,
+      confirmText: '确认回退',
+      cancelText: '取消',
+      danger: true,
+      onConfirm: async () => {
+        try {
+          button.disabled = true;
+          await rollbackLatestPeriodPayment(periodIndex);
+          showToast('已回退，本期恢复为未还');
+          await refresh();
+        } catch (error) {
+          button.disabled = false;
+          showToast(error.message || '回退失败');
+        }
+      }
+    });
+  });
 
   document.getElementById('confirm-current')?.addEventListener('click', async () => {
     if (!next) return;

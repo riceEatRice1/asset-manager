@@ -247,6 +247,21 @@ export async function confirmPeriodPayment(periodIndex, scheduleRow) {
   }
 }
 
+export async function rollbackLatestPeriodPayment(expectedPeriodIndex) {
+  const payments = await getConfirmedPayments();
+  const latest = payments
+    .filter(payment => !payment.isPrepayment)
+    .sort((a, b) => b.periodIndex - a.periodIndex)[0];
+
+  if (!latest) throw new Error('暂无可回退的还款');
+  if (latest.periodIndex !== expectedPeriodIndex) {
+    throw new Error('还款状态已变化，请刷新后重试');
+  }
+
+  await db.loanPayments.delete(latest.id);
+  return latest;
+}
+
 export async function recordPrepayment({ periodIndex, date, prepayAmount, note }) {
   await db.loanPayments.add({
     periodIndex,
