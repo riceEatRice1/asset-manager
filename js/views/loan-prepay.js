@@ -15,7 +15,7 @@ import {
   getPrepayContext,
   getNextScheduledPayment,
   resolvePrepayPeriodIndex,
-  simulateShortenByYears,
+  simulateShortenToYears,
   simulateReducePayment,
   compareSchedules
 } from '../loan/calculator.js';
@@ -72,12 +72,12 @@ function renderSummaryBlock(summary, mode) {
         ${currentLine}
         <div class="loan-stat-row"><span>新月供（首期）</span><strong>${formatCurrency(summary.newMonthlyPayment)}</strong></div>
         ${paymentDeltaLine(summary.currentMonthlyPayment, summary.newMonthlyPayment, '首期月供变化')}
-        <div class="loan-stat-row"><span>缩短时间</span><strong>${summary.shortenYears} 年（${summary.shortenMonths} 期）</strong></div>
+        <div class="loan-stat-row"><span>调整后期限</span><strong>${summary.remainingYears} 年（${summary.newRemainingMonths} 期）</strong></div>
         <div class="loan-stat-row"><span>计划剩余</span><strong>${summary.oldRemainingMonths} 期 → ${summary.newRemainingMonths} 期</strong></div>
         <div class="loan-stat-row"><span>结束日</span><strong>${summary.oldEndDate || '-'} → ${summary.newEndDate || '-'}</strong></div>
         <div class="loan-stat-row"><span>剩余本金</span><strong>${formatCurrency(summary.remainingPrincipal)}</strong></div>
         <div class="loan-stat-row"><span>剩余利息</span><strong>${formatCurrency(summary.remainingInterest)}</strong></div>
-        <p class="form-hint" style="margin-top:8px">缩短年限：提前还后本金 ÷ 新剩余期数（等额本金）。缩得越多年限，期数越少，首期月供越高。</p>
+        <p class="form-hint" style="margin-top:8px">调整剩余期限：从提前还款后的下一还款日起，按目标年限重新生成等额本金计划。</p>
       </div>`;
   }
   return `
@@ -109,9 +109,13 @@ async function refresh() {
     for (const sc of scenarios) {
       const snap = sc.snapshot || {};
       const adopted = isScenarioAdopted(sc, payments);
+      const legacyRemainingYears = sc.shortenYears
+        ? Math.max(1, Math.round(profile.termMonths / 12) - sc.shortenYears)
+        : null;
+      const remainingYears = sc.remainingYears || snap.remainingYears || legacyRemainingYears;
       const modeLabel =
         sc.adjustMode === 'shorten_term'
-          ? `缩 ${sc.shortenYears || '?'} 年`
+          ? `调整至 ${remainingYears || '?'} 年`
           : '减月供';
       const adoptAction = adopted
         ? '<span class="loan-scenario-status">已采纳</span>'
@@ -135,7 +139,7 @@ async function refresh() {
   const simPanels = simContext
     ? `
     <div class="card" id="shorten-panel">
-      <h4 class="loan-mode-title">缩短年限</h4>
+      <h4 class="loan-mode-title">调整剩余期限</h4>
       <p class="form-hint">挂靠第 ${simContext.periodIndex} 期 · 提前还后余额 ${formatCurrency(simContext.ctx.balanceAfter)}</p>
       <div class="loan-stat-row"><span>当前计划剩余</span><strong>${simContext.ctx.remainingMonths} 期</strong></div>
       ${simContext.ctx.planEndDate ? `<div class="loan-stat-row"><span>当前计划结束日</span><strong>${simContext.ctx.planEndDate}</strong></div>` : ''}
@@ -145,10 +149,10 @@ async function refresh() {
       <div class="loan-stat-row"><span>不提前还 · 下期月供</span><strong>${currentNext ? formatCurrency(currentNext.plannedPayment) : '-'}</strong></div>
       ${currentNext ? `<div class="loan-stat-row"><span>对应期次</span><strong>第 ${currentNext.periodIndex} 期 · ${currentNext.dueDate}</strong></div>` : ''}
       <div class="form-group" style="margin-top:12px">
-        <label class="form-label">预计缩短年限（年，整数）</label>
-        <input class="form-input" id="shorten-years" type="number" min="1" step="1" placeholder="例如 1" value="${simContext.lastShortenYears || ''}">
+        <label class="form-label">调整后剩余期限（年，整数）</label>
+        <input class="form-input" id="remaining-years" type="number" min="1" step="1" placeholder="例如 20" value="${simContext.lastRemainingYears || ''}">
       </div>
-      <button class="btn btn-primary btn-block" id="btn-run-shorten">生成缩短年限方案</button>
+      <button class="btn btn-primary btn-block" id="btn-run-shorten">生成期限调整方案</button>
       <div id="shorten-result"></div>
     </div>
 
@@ -280,9 +284,9 @@ async function buildSimContextFromForm() {
 
 async function rerunSimResultsIfNeeded() {
   if (!simContext) return;
-  if (simContext.lastShortenYears) {
-    const input = document.getElementById('shorten-years');
-    if (input) input.value = simContext.lastShortenYears;
+  if (simContext.lastRemainingYears) {
+    const input = document.getElementById('remaining-years');
+    if (input) input.value = simContext.lastRemainingYears;
     await onRunShorten();
   }
   if (simContext.hadReduceResult) {
@@ -292,12 +296,13 @@ async function rerunSimResultsIfNeeded() {
 
 async function onStartSim() {
   const wasSimulating = !!simContext;
-  const prevShortenYears = wasSimulating
-    ? parseInt(document.getElementById('shorten-years')?.value, 10) ||
-      simContext.lastShortenYears ||
+  const prevRemainingYears = wasSimulating
+    ? parseInt(document.getElementById('remaining-years')?.value, 10) ||
+      simContext.lastRemainingYears ||
       null
     : null;
-  const hadShortenResult = wasSimulating && !!(prevShortenYears && prevShortenYears >= 1);
+  const hadShortenResult =
+    wasSimulating && !!(prevRemainingYears && prevRemainingYears >= 1);
   const hadReduceResult = wasSimulating && !!simContext.hadReduceResult;
 
   const next = await buildSimContextFromForm();
@@ -307,8 +312,8 @@ async function onStartSim() {
     showToast(next.prepayWarn, 3500);
   }
 
-  if (hadShortenResult && prevShortenYears) {
-    next.lastShortenYears = prevShortenYears;
+  if (hadShortenResult && prevRemainingYears) {
+    next.lastRemainingYears = prevRemainingYears;
     next.hadShortenResult = true;
   }
   if (hadReduceResult) {
@@ -324,20 +329,21 @@ async function onStartSim() {
 
 async function onRunShorten() {
   if (!simContext) return;
-  const shortenYears = parseInt(document.getElementById('shorten-years').value, 10);
-  if (!shortenYears || shortenYears < 1) {
-    showToast('请填写整数年（≥1）');
+  const remainingYears = parseInt(
+    document.getElementById('remaining-years').value,
+    10
+  );
+  if (!remainingYears || remainingYears < 1) {
+    showToast('请填写调整后的整数年限（≥1）');
     return;
   }
 
-  const result = simulateShortenByYears(
+  const result = simulateShortenToYears(
     simContext.active,
     simContext.periodIndex,
     simContext.amount,
-    shortenYears,
+    remainingYears,
     simContext.profile.annualRate,
-    simContext.profile.termMonths,
-    simContext.profile.gjjPrincipal,
     simContext.prepayOpts
   );
 
@@ -346,7 +352,7 @@ async function onRunShorten() {
     return;
   }
 
-  simContext.lastShortenYears = shortenYears;
+  simContext.lastRemainingYears = remainingYears;
   simContext.hadShortenResult = true;
 
   const cmp = compareSchedules(simContext.baseline, result.rows);
@@ -359,12 +365,12 @@ async function onRunShorten() {
 
   el.querySelector('.save-scenario-btn')?.addEventListener('click', async () => {
     await saveScenario({
-      name: simContext.name || `缩短 ${shortenYears} 年`,
+      name: simContext.name || `调整至 ${remainingYears} 年`,
       periodIndex: simContext.periodIndex,
       prepayDate: simContext.date,
       prepayAmount: simContext.amount,
       adjustMode: 'shorten_term',
-      shortenYears,
+      remainingYears,
       snapshot: {
         ...result.summary,
         savedInterest: cmp.savedInterest
@@ -407,7 +413,7 @@ async function onRunReduce() {
       prepayDate: simContext.date,
       prepayAmount: simContext.amount,
       adjustMode: 'reduce_payment',
-      shortenYears: null,
+      remainingYears: null,
       snapshot: {
         ...result.summary,
         savedInterest: cmp.savedInterest

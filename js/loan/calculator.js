@@ -275,17 +275,15 @@ function summarizeTail(rows, periodIndex) {
 }
 
 /**
- * 缩短年限：提前还后余额按「新剩余期数」等额本金重算
- * 例：剩 50 万 / 25 年，提前还 5 万后 45 万；缩 1 年 → 还 24 年；缩 10 年 → 还 15 年（月供更高）
+ * 调整剩余期限：提前还后余额按「目标剩余年限」等额本金重算
+ * 例：8 月提前还后调整为 20 年，从下一还款日生成 240 期；确认首期后剩 239 期
  */
-export function simulateShortenByYears(
+export function simulateShortenToYears(
   rows,
   periodIndex,
   prepayAmountCents,
-  shortenYears,
+  remainingYears,
   annualRate,
-  termMonths,
-  principalCents,
   prepayOpts = {}
 ) {
   const ctx = getPrepayContext(
@@ -297,13 +295,13 @@ export function simulateShortenByYears(
   if (!ctx) return { error: '期次无效' };
   if (ctx.balanceAfter <= 0) return { error: '提前还款后余额为 0' };
 
-  const shortenMonths = Math.round(shortenYears) * 12;
-  const newRemaining = ctx.remainingMonths - shortenMonths;
-  if (newRemaining < 1) {
+  const newRemaining = Math.round(remainingYears) * 12;
+  if (newRemaining < 1 || newRemaining >= ctx.remainingMonths) {
     return {
-      error: `最多可缩短 ${Math.floor(ctx.remainingMonths / 12)} 年（当前计划剩余 ${ctx.remainingMonths} 期）`
+      error: `调整后期限需少于当前剩余 ${ctx.remainingMonths} 期`
     };
   }
+  const monthsShortened = ctx.remainingMonths - newRemaining;
 
   const currentNext = getNextScheduledPayment(rows, periodIndex);
 
@@ -328,9 +326,8 @@ export function simulateShortenByYears(
       balanceAfter: ctx.balanceAfter,
       oldEndDate: ctx.planEndDate,
       oldRemainingMonths: ctx.remainingMonths,
-      monthsShortened: shortenMonths,
-      shortenYears: Math.round(shortenYears),
-      shortenMonths,
+      monthsShortened,
+      remainingYears: Math.round(remainingYears),
       newEndDate: tail.newEndDate,
       remainingPrincipal: tail.remainingPrincipal,
       remainingInterest: tail.remainingInterest,
@@ -396,16 +393,19 @@ export function applyPrepayment(
     options.principalCents ?? rows[0]?.openingBalance ?? 0;
 
   if (mode === 'shorten_term') {
-    const years = Number(options.shortenYears) || 0;
-    if (years > 0) {
-      const result = simulateShortenByYears(
+    const legacyShortenYears = Number(options.shortenYears) || 0;
+    const remainingYears =
+      Number(options.remainingYears) ||
+      (legacyShortenYears > 0
+        ? Math.max(1, Math.round(termMonths / 12) - legacyShortenYears)
+        : 0);
+    if (remainingYears > 0) {
+      const result = simulateShortenToYears(
         rows,
         periodIndex,
         prepayAmountCents,
-        years,
-        annualRate,
-        termMonths,
-        principalCents
+        remainingYears,
+        annualRate
       );
       return result.error ? rows : result.rows;
     }

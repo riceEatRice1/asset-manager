@@ -57,6 +57,75 @@ db.version(3).stores({
   }
 });
 
+db.version(4).stores({
+  accounts: '++id, order, type, isArchived',
+  records: '++id, accountId, date, [accountId+date]',
+  loanProfile: '++id',
+  loanSchedule: '++id, scheduleType, [scheduleType+periodIndex]',
+  loanPayments: '++id, periodIndex, date, status',
+  loanScenarios: '++id, createdAt',
+  loanGoals: '++id, type',
+  loanPlannedPrepays: '++id, plannedDate',
+  loanPersonalBorrowers: '++id, order',
+  loanPersonalPayments: '++id, borrowerId, date, [borrowerId+date]'
+}).upgrade(async tx => {
+  const profile = await tx.table('loanProfile').toCollection().first();
+  if (!profile) return;
+
+  const [scenarios, payments, baseline] = await Promise.all([
+    tx.table('loanScenarios').toArray(),
+    tx.table('loanPayments').toArray(),
+    tx.table('loanSchedule').where('scheduleType').equals('baseline').sortBy('periodIndex')
+  ]);
+  const legacyAdopted = scenarios.filter(scenario => {
+    if (scenario.adjustMode !== 'shorten_term' || scenario.remainingYears) {
+      return false;
+    }
+    return scenario.adoptedAt || payments.some(payment =>
+      payment.isPrepayment &&
+      payment.periodIndex === scenario.periodIndex &&
+      payment.prepayAmount === scenario.prepayAmount &&
+      payment.date === scenario.prepayDate
+    );
+  });
+
+  if (legacyAdopted.length !== 1 || baseline.length === 0) return;
+
+  const scenario = legacyAdopted[0];
+  const shortenYears =
+    Number(scenario.shortenYears) ||
+    Number(scenario.snapshot?.shortenYears) ||
+    0;
+  const remainingYears = Math.round(profile.termMonths / 12) - shortenYears;
+  if (remainingYears < 1) return;
+
+  const repairedRows = applyPrepayment(
+    baseline,
+    scenario.periodIndex,
+    scenario.prepayAmount,
+    scenario.adjustMode,
+    profile.annualRate,
+    profile.termMonths,
+    { remainingYears, principalCents: profile.gjjPrincipal }
+  );
+  if (repairedRows === baseline) return;
+
+  const schedule = tx.table('loanSchedule');
+  await schedule.where('scheduleType').equals('active').delete();
+  await schedule.bulkAdd(
+    repairedRows.map(row => ({ scheduleType: 'active', ...row }))
+  );
+  await tx.table('loanScenarios').update(scenario.id, {
+    remainingYears,
+    snapshot: {
+      ...(scenario.snapshot || {}),
+      remainingYears,
+      newRemainingMonths: remainingYears * 12,
+      newEndDate: repairedRows[repairedRows.length - 1]?.dueDate || null
+    }
+  });
+});
+
 // ========== Profile ==========
 
 export async function getLoanProfile() {
@@ -221,12 +290,18 @@ export async function adoptScenario(scenario) {
     throw new Error('方案期次无效，请重新模拟并保存');
   }
 
-  const shortenYears =
+  const legacyShortenYears =
     Number(scenario.shortenYears) ||
     Number(scenario.snapshot?.shortenYears) ||
     0;
-  if (scenario.adjustMode === 'shorten_term' && shortenYears < 1) {
-    throw new Error('缩短年限方案缺少「缩短年数」，请重新生成并保存');
+  const remainingYears =
+    Number(scenario.remainingYears) ||
+    Number(scenario.snapshot?.remainingYears) ||
+    (legacyShortenYears > 0
+      ? Math.max(1, Math.round(profile.termMonths / 12) - legacyShortenYears)
+      : 0);
+  if (scenario.adjustMode === 'shorten_term' && remainingYears < 1) {
+    throw new Error('期限调整方案缺少「调整后年限」，请重新生成并保存');
   }
 
   const newRows = applyPrepayment(
@@ -237,7 +312,7 @@ export async function adoptScenario(scenario) {
     profile.annualRate,
     profile.termMonths,
     {
-      shortenYears,
+      remainingYears,
       principalCents: profile.gjjPrincipal
     }
   );
