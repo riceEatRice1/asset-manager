@@ -118,27 +118,14 @@ export function resolvePrepayPeriodIndex(rows, prepayDate, paymentRecords = []) 
 }
 
 /** 提前还款后的上下文（基于当前 active 计划） */
-export function getPrepayContext(
-  rows,
-  periodIndex,
-  prepayAmountCents,
-  opts = {}
-) {
+export function getPrepayContext(rows, periodIndex, prepayAmountCents) {
   const anchor = rows.find(r => r.periodIndex === periodIndex);
   if (!anchor) return null;
 
   const kept = rows.filter(r => r.periodIndex <= periodIndex);
   const remainingMonths = rows.filter(r => r.periodIndex > periodIndex).length;
 
-  let baseBalance = anchor.closingBalance;
-  // 有提前还记录但计划未缩期：说明未采纳，需从余额再扣历史提前还
-  if (
-    opts.unappliedPrepayCents > 0 &&
-    opts.activeLen >= opts.baselineLen
-  ) {
-    baseBalance = Math.max(0, baseBalance - opts.unappliedPrepayCents);
-  }
-
+  const baseBalance = anchor.closingBalance;
   const balanceAfter = Math.max(0, baseBalance - prepayAmountCents);
 
   return {
@@ -283,15 +270,9 @@ export function simulateShortenToYears(
   periodIndex,
   prepayAmountCents,
   remainingYears,
-  annualRate,
-  prepayOpts = {}
+  annualRate
 ) {
-  const ctx = getPrepayContext(
-    rows,
-    periodIndex,
-    prepayAmountCents,
-    prepayOpts
-  );
+  const ctx = getPrepayContext(rows, periodIndex, prepayAmountCents);
   if (!ctx) return { error: '期次无效' };
   if (ctx.balanceAfter <= 0) return { error: '提前还款后余额为 0' };
 
@@ -340,16 +321,9 @@ export function simulateReducePayment(
   rows,
   periodIndex,
   prepayAmountCents,
-  annualRate,
-  termMonths,
-  prepayOpts = {}
+  annualRate
 ) {
-  const ctx = getPrepayContext(
-    rows,
-    periodIndex,
-    prepayAmountCents,
-    prepayOpts
-  );
+  const ctx = getPrepayContext(rows, periodIndex, prepayAmountCents);
   if (!ctx) return { error: '期次无效' };
   if (ctx.balanceAfter <= 0) return { error: '提前还款后余额为 0' };
 
@@ -437,8 +411,7 @@ export function applyPrepayment(
       rows,
       periodIndex,
       prepayAmountCents,
-      annualRate,
-      termMonths
+      annualRate
     );
     return result.error ? rows : result.rows;
   }

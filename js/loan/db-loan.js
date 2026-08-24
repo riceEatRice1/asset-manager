@@ -7,6 +7,19 @@ import {
   getNextUnpaidPeriod
 } from './calculator.js';
 
+function toScheduleRecord(scheduleType, row) {
+  return {
+    scheduleType,
+    periodIndex: row.periodIndex,
+    dueDate: row.dueDate,
+    plannedPrincipal: row.plannedPrincipal,
+    plannedInterest: row.plannedInterest,
+    plannedPayment: row.plannedPayment,
+    openingBalance: row.openingBalance,
+    closingBalance: row.closingBalance
+  };
+}
+
 // Dexie v2 表定义（与 v1 并存升级）
 db.version(2).stores({
   accounts: '++id, order, type, isArchived',
@@ -113,7 +126,7 @@ db.version(4).stores({
   const schedule = tx.table('loanSchedule');
   await schedule.where('scheduleType').equals('active').delete();
   await schedule.bulkAdd(
-    repairedRows.map(row => ({ scheduleType: 'active', ...row }))
+    repairedRows.map(row => toScheduleRecord('active', row))
   );
   await tx.table('loanScenarios').update(scenario.id, {
     remainingYears,
@@ -171,7 +184,7 @@ export async function clearSchedules(scheduleType) {
 
 export async function saveScheduleRows(scheduleType, rows) {
   await clearSchedules(scheduleType);
-  const records = rows.map(row => ({ scheduleType, ...row }));
+  const records = rows.map(row => toScheduleRecord(scheduleType, row));
   await db.loanSchedule.bulkAdd(records);
 }
 
@@ -211,6 +224,7 @@ export async function getPaymentForPeriod(periodIndex) {
   return db.loanPayments
     .where('periodIndex')
     .equals(periodIndex)
+    .filter(payment => !payment.isPrepayment)
     .first();
 }
 
@@ -272,6 +286,137 @@ export function isScenarioAdopted(scenario, payments) {
       p.prepayAmount === scenario.prepayAmount &&
       p.date === scenario.prepayDate
   );
+}
+
+function getScenarioRemainingYears(scenario, profile) {
+  const explicit =
+    Number(scenario.remainingYears) ||
+    Number(scenario.snapshot?.remainingYears) ||
+    0;
+  if (explicit > 0) return explicit;
+
+  const shortened =
+    Number(scenario.shortenYears) ||
+    Number(scenario.snapshot?.shortenYears) ||
+    0;
+  return shortened > 0
+    ? Math.max(1, Math.round(profile.termMonths / 12) - shortened)
+    : 0;
+}
+
+function schedulesMatch(current, expected) {
+  const fields = [
+    'periodIndex',
+    'dueDate',
+    'plannedPrincipal',
+    'plannedInterest',
+    'plannedPayment',
+    'openingBalance',
+    'closingBalance'
+  ];
+  return current.length === expected.length && current.every((row, index) =>
+    fields.every(field => row[field] === expected[index]?.[field])
+  );
+}
+
+export async function reconcileAdoptedLoanPlan() {
+  const [profile, storedBaseline, active, scenarios, payments] = await Promise.all([
+    getLoanProfile(),
+    getScheduleRows('baseline'),
+    getScheduleRows('active'),
+    getScenarios(),
+    getConfirmedPayments()
+  ]);
+  if (!profile) return { repaired: false };
+
+  const baseline = generateEqualPrincipalSchedule({
+    principalCents: profile.gjjPrincipal,
+    annualRate: profile.annualRate,
+    termMonths: profile.termMonths,
+    firstPaymentDate: profile.firstPaymentDate
+  });
+  const baselineChanged = !schedulesMatch(storedBaseline, baseline);
+
+  const adopted = scenarios
+    .filter(scenario => isScenarioAdopted(scenario, payments))
+    .sort((a, b) =>
+      (a.prepayDate || '').localeCompare(b.prepayDate || '') ||
+      (a.createdAt || 0) - (b.createdAt || 0)
+    );
+  if (adopted.length === 0) {
+    const activeChanged = !schedulesMatch(active, baseline);
+    if (!baselineChanged && !activeChanged) return { repaired: false };
+    await db.transaction('rw', db.loanSchedule, async () => {
+      if (baselineChanged) await saveScheduleRows('baseline', baseline);
+      if (activeChanged) await saveScheduleRows('active', baseline);
+    });
+    return {
+      repaired: true,
+      baselineChanged,
+      scheduleChanged: activeChanged,
+      correctedPayments: 0
+    };
+  }
+
+  let expected = baseline;
+  for (const scenario of adopted) {
+    const remainingYears = getScenarioRemainingYears(scenario, profile);
+    const next = applyPrepayment(
+      expected,
+      scenario.periodIndex,
+      scenario.prepayAmount,
+      scenario.adjustMode,
+      profile.annualRate,
+      profile.termMonths,
+      {
+        remainingYears,
+        principalCents: profile.gjjPrincipal
+      }
+    );
+    if (next === expected) return { repaired: false };
+    expected = next;
+  }
+
+  const scheduleChanged = !schedulesMatch(active, expected);
+  const regularPayments = payments.filter(payment => !payment.isPrepayment);
+  const paymentChanges = regularPayments
+    .map(payment => {
+      const row = expected.find(item => item.periodIndex === payment.periodIndex);
+      if (!row) return null;
+      const changed =
+        payment.date !== row.dueDate ||
+        payment.actualPrincipal !== row.plannedPrincipal ||
+        payment.actualInterest !== row.plannedInterest;
+      return changed ? { payment, row } : null;
+    })
+    .filter(Boolean);
+
+  if (!baselineChanged && !scheduleChanged && paymentChanges.length === 0) {
+    return { repaired: false };
+  }
+
+  await db.transaction('rw', [db.loanSchedule, db.loanPayments], async () => {
+    if (baselineChanged) {
+      await saveScheduleRows('baseline', baseline);
+    }
+    if (scheduleChanged) {
+      await saveScheduleRows('active', expected);
+    }
+    for (const { payment, row } of paymentChanges) {
+      await db.loanPayments.update(payment.id, {
+        date: row.dueDate,
+        actualPrincipal: row.plannedPrincipal,
+        actualInterest: row.plannedInterest
+      });
+    }
+  });
+
+  return {
+    repaired: true,
+    baselineChanged,
+    scheduleChanged,
+    correctedPayments: paymentChanges.length
+  };
 }
 
 export async function adoptScenario(scenario) {
@@ -462,6 +607,7 @@ export async function getLoanSummary() {
   const profile = await getLoanProfile();
   if (!profile) return null;
 
+  await reconcileAdoptedLoanPlan();
   const baseline = await getScheduleRows('baseline');
   const active = await getScheduleRows('active');
   const payments = await getConfirmedPayments();

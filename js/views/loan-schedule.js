@@ -4,7 +4,8 @@ import {
   getLoanProfile,
   getScheduleRows,
   getConfirmedPayments,
-  confirmPeriodPayment
+  confirmPeriodPayment,
+  reconcileAdoptedLoanPlan
 } from '../loan/db-loan.js';
 import { getNextUnpaidPeriod } from '../loan/calculator.js';
 
@@ -26,6 +27,7 @@ async function refresh() {
     return;
   }
 
+  await reconcileAdoptedLoanPlan();
   const active = await getScheduleRows('active');
   const payments = await getConfirmedPayments();
   const confirmed = payments.filter(p => !p.isPrepayment).map(p => p.periodIndex);

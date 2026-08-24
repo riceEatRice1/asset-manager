@@ -1,5 +1,5 @@
-const CACHE_NAME = 'asset-manager-v15';
-const CDN_CACHE = 'asset-manager-cdn-v15';
+const CACHE_NAME = 'asset-manager-v16';
+const CDN_CACHE = 'asset-manager-cdn-v16';
 
 const APP_SHELL = [
   './',

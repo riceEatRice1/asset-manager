@@ -8,7 +8,8 @@ import {
   adoptScenario,
   deleteScenario,
   getConfirmedPayments,
-  isScenarioAdopted
+  isScenarioAdopted,
+  reconcileAdoptedLoanPlan
 } from '../loan/db-loan.js';
 import { navigate } from '../router.js';
 import {
@@ -24,19 +25,6 @@ async function leaveAfterSaveScenario() {
   simContext = null;
   showToast('方案已保存');
   await refresh();
-}
-
-function buildPrepayOpts(active, baseline, payments, periodIndex) {
-  const prepaySum = payments
-    .filter(p => p.isPrepayment && p.periodIndex <= periodIndex)
-    .reduce((s, p) => s + (p.prepayAmount || 0), 0);
-  // 计划已缩期说明已采纳，余额在计划里，勿重复扣减
-  const planReflectsPrepay = active.length < baseline.length;
-  return {
-    activeLen: active.length,
-    baselineLen: baseline.length,
-    unappliedPrepayCents: planReflectsPrepay ? 0 : prepaySum
-  };
 }
 
 export const title = '提前还款';
@@ -231,6 +219,7 @@ async function refresh() {
 
 async function buildSimContextFromForm() {
   const profile = await getLoanProfile();
+  await reconcileAdoptedLoanPlan();
   const active = await getScheduleRows('active');
 
   const date = document.getElementById('prepay-date')?.value;
@@ -251,17 +240,13 @@ async function buildSimContextFromForm() {
 
   const { periodIndex, maxFromPayments } = resolved;
   const baseline = await getScheduleRows('baseline');
-  const prepayOpts = buildPrepayOpts(active, baseline, payments, periodIndex);
-  const ctx = getPrepayContext(active, periodIndex, amount, prepayOpts);
+  const ctx = getPrepayContext(active, periodIndex, amount);
   if (!ctx || ctx.balanceAfter <= 0) {
     showToast('提前还款金额过大或无效');
     return null;
   }
 
-  const prepayWarn =
-    prepayOpts.unappliedPrepayCents > 0
-      ? '历史提前还尚未写入计划（请对以往方案点「采纳」）。本次测算已按记录扣减余额。'
-      : '';
+  const prepayWarn = '';
 
   const currentNext = getNextScheduledPayment(active, periodIndex);
 
@@ -269,8 +254,6 @@ async function buildSimContextFromForm() {
     profile,
     active,
     baseline,
-    payments,
-    prepayOpts,
     prepayWarn,
     date,
     amount,
@@ -343,8 +326,7 @@ async function onRunShorten() {
     simContext.periodIndex,
     simContext.amount,
     remainingYears,
-    simContext.profile.annualRate,
-    simContext.prepayOpts
+    simContext.profile.annualRate
   );
 
   if (result.error) {
@@ -387,9 +369,7 @@ async function onRunReduce() {
     simContext.active,
     simContext.periodIndex,
     simContext.amount,
-    simContext.profile.annualRate,
-    simContext.profile.termMonths,
-    simContext.prepayOpts
+    simContext.profile.annualRate
   );
 
   if (result.error) {
